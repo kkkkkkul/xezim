@@ -8,6 +8,112 @@ in [docs/user-guide.md](docs/user-guide.md); building and contributing are in
 
 ### Unreleased
 
+**Correctness**
+
+- Resolve UDP terminal indices using SystemVerilog expression widths.
+- Resolve each continuous unpacked-slice driver per element and model trireg
+  charge decay.
+- Evaluate independent UPF supply handles and voltage-specific PST states.
+  Apply isolation exclusions per lane.
+- Preserve equal strings and handles in unknown conditionals while evaluating
+  both arms. Accept wide positive streaming slice sizes and reject tagged
+  union parameter initializers in child instances (§6.20, §11.4.11, §11.4.14).
+- Keep division, remainder and power results four-state when their operands
+  alone cannot rule out an unknown result (§11.4.3).
+
+- Wake an edge-triggered block on a VPI deposit that matures in the
+  Active region, such as a zero-delay `vpiInertialDelay` write from
+  `cbReadWriteSynch` (cocotb's default writes). Such a write was taken for
+  the block's own write, so `always_ff @(posedge clk or negedge rst_n)`
+  driven over VPI stayed X (§9.4.2, §38.34, #2265; regression in 0.11.8).
+- Keep `$unsigned` on signed bitwise results so a wider assignment zero-extends
+  the value, including when one operand is a signed constant (§11.8.1).
+- Apply scoped UPF files independently to every selected instance. Resolve
+  supply connections across instance boundaries and preserve distinct supply
+  names.
+- Resolve power-switch states from their individual inputs and controls,
+  including partial power and error states. Respect the isolation supply
+  and clamp the selected output lanes.
+- Restore saved retention values and honor explicit exclusions from
+  retention.
+- Use the full shift count and zero-fill unsigned arithmetic right shifts in
+  the Cranelift JIT (§11.4.10, #2258, #2263).
+- Run calls with writable formals once in audited conditions (§12.4, §13.5, #2252).
+- Snapshot only the initialized time words in VPI array writes (§38.35, #2255).
+- Declare supply nets and ports in the scope of their named power domain
+  (IEEE 1801 §6.20, #2253).
+- Stop the named task activation when `disable` uses an instance path,
+  then resume its caller (§9.6.2, §25.7.4, #2259).
+- Keep forks the caller started before entering a disabled task, including
+  descendants adopted while the task ran (§9.6.2).
+- Read only the selected payload of a C time record and initialize VPI
+  time and delay outputs directly (§38.10, §38.34, §38.36).
+- Let a VPI worker inspect the active system task or function's arguments
+  and set the function result while the invoking routine waits (§38.33).
+- Answer worker VPI time, timescale and scheduled-event queries from shared
+  timing state, without borrowing the simulator (§38.13, §38.34, §38.35).
+- Let VPI workers cancel delayed writes through the scheduler's shared
+  queue. Scheduled-event handles are scoped to their simulation (§38.34).
+- Let VPI workers inspect and remove callback registrations through owned
+  metadata and a shared callback queue (§38.35, §38.36).
+- Accept positive object-free `cbAfterDelay` requests from VPI workers
+  through the callback queue (§38.36.2).
+- Extend the worker callback queue to future timed callbacks, next-time
+  callbacks and registrations that only need handle metadata (§38.36).
+- Validate same-slot timer registrations from workers against the published
+  slot-start and read-only phase (§38.36.2).
+- Answer VPI worker queries for the simulator arguments and module default
+  net types from the callback context (§37.3, Clause 38).
+- Record worker VPI errors directly when no `cbPLIError` callback is registered
+  (§38.36.3).
+- Read signal slots, slices and packed memory words from parked callbacks
+  through shared signal storage (§38.16).
+- Queue worker VPI deposits specified in simulation ticks directly through
+  the delayed-write scheduler (§38.34).
+- Streaming concatenation targets a fixed-size unpacked array as a
+  fixed-width target rather than a flexible absorber: its element count is
+  counted toward the target total, so a source too short to fill it is a
+  width error, and a fixed array in a non-final position leaves the bits its
+  own elements do not absorb to the targets after it. A stream wider than
+  the fixed targets is legal and discards the excess low-order bits
+  (§11.4.14.3).
+- Algebraic constant-fold and strength-reduction rewrites (`x + 0`, `x - 0`,
+  `x * 1`, `x * 0`, `x * 2**k`, `x ** 1`, `x / 2**k`, `x % 2**k`) fire only
+  when the operand is provably 2-state; on any x/z bit they leave the
+  all-x result IEEE 1800-2023 §11.4.3 requires. A constant `0 - x` is no
+  longer rewritten to `x`.
+- A signed value plus an unsigned constant zero keeps its signedness, so
+  `(-8'sd5 + 8'd0) < 0` evaluates to `0`, and constant folding drops the
+  folded register from the constant table on every rewrite path.
+- Two-state lowering fixes: a positive `>>>` by an amount at least the width
+  yields `0` (not the all-ones fill), an arithmetic right shift no longer
+  shifts by 64 in a no-op guard, and `0 ** negative` yields all-x per
+  Table 11-4 instead of `0`.
+
+**Command line**
+
+- Recompile artifacts and regenerate checkpoints for the updated format.
+
+**Performance**
+
+- Share UDP definitions and compact UDP lookup tables.
+- Avoid mirroring the full signal table for each `$monitor` time slot.
+- Visit each type-wide bind target once per directive and resolution pass,
+  even when a local bind is declared in many instances (§23.11, #721).
+
+### 0.11.8 — power-aware simulation, scheduling, and SystemVerilog conformance (December 2026)
+
+UPF power-down resets unretained collections on every transition. Class
+array bounds follow each specialization, and interface task exports support
+`extern forkjoin`. SDF annotation handles more delay constructs and applies
+runtime scale and log arguments. The simulator also reduces delayed-update
+work and supports VPI calls from a worker thread during a callback.
+
+Recompile `.xez` and `.xzc` designs saved with earlier releases. A
+`-v` or `-y` library file starts with command-line defines. Use
+`--carry-src-macros` if it needs macros from source files, and
+`--carry-lib-macros` if it needs macros from earlier library files.
+
 **Command line**
 
 - Accept version aliases, uncapped runs, compatibility defaults, and additional coverage and preprocessor options (#2055, #2056, #2058).

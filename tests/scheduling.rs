@@ -757,3 +757,9 @@ mod star_suspending_body;
 mod lazy_initial_order;
 #[path = "scheduling/lazy_initial_unrolled_1056.rs"]
 mod lazy_initial_unrolled_1056;
+#[path = "scheduling/process_condition_effects.rs"]
+mod process_condition_effects;
+#[path = "scheduling/port_packed_comb_sensitivity.rs"]
+mod port_packed_comb_sensitivity;
+#[path = "scheduling/always_star_const_port_time0.rs"]
+mod always_star_const_port_time0;

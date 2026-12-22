@@ -149,7 +149,7 @@ impl Simulator {
         env: &mut HashMap<String, Value>,
     ) -> bool {
         match &expr.kind {
-            ExprKind::Number(NumberLiteral::Integer { .. }) => true,
+            ExprKind::Number(n) if matches!(**n, NumberLiteral::Integer { .. }) => true,
             ExprKind::Paren(inner) => self.static_index_env(inner, scope, env),
             ExprKind::Ident(h)
                 if h.root.is_none() && h.path.len() == 1 && h.path[0].selects.is_empty() =>
@@ -213,13 +213,13 @@ impl Simulator {
             return None;
         }
         let mut fixed = (**index).clone();
-        fixed.kind = ExprKind::Number(NumberLiteral::Integer {
+        fixed.kind = ExprKind::Number(Box::new(NumberLiteral::Integer {
             size: Some(64),
             signed: false,
             base: NumberBase::Decimal,
             value: label.to_string(),
             cached_val: Default::default(),
-        });
+        }));
         let mut selected = expr.clone();
         selected.kind = ExprKind::Index {
             expr: base.clone(),
@@ -312,7 +312,8 @@ fn update_constants<const COUNT: bool>(
                 }
             }
         }
-        Insn::Select(dst, condition, then_reg, else_reg) => {
+        Insn::Select(d) => {
+            let (dst, condition, then_reg, else_reg) = (&d.dest, &d.cond, &d.r#then, &d.r#else);
             let result = known
                 .get(&Key(*condition))
                 .and_then(|&c| known.get(&Key(*if c == 0 { else_reg } else { then_reg })))
@@ -340,7 +341,7 @@ fn instruction<const COUNT: bool>(
     match insn {
         LoadSignal(_, s) | LoadSignalSigned(_, s) => push(reads, Region::Whole { sid: sid(*s)? })?,
         LoadSignalBit(_, s, b) => push(reads, bits(*s as usize, *b, *b, widths)?)?,
-        LoadSignalRange(_, s, l, r) => push(reads, bits(*s as usize, *l, *r, widths)?)?,
+        LoadSignalRange(d) => push(reads, bits(d.signal_id as usize, d.left, d.right, widths)?)?,
         BranchIfSignalFalse(s, _, b) => {
             push(
                 reads,
@@ -351,23 +352,27 @@ fn instruction<const COUNT: bool>(
                 },
             )?;
         }
-        LoadSignalRangeDyn(_, s, _, _) => {
+        LoadSignalRangeDyn(d) => {
             *precision = Precision::Conservative(ConservativeReason::DynamicIndex);
-            push(reads, Region::Whole { sid: sid(*s)? })?;
+            push(reads, Region::Whole { sid: sid(d.signal_id)? })?;
         }
         BlockingAssign(s, _, _) => push(writes, Region::Whole { sid: sid(*s)? })?,
-        BlockingAssignRange(s, l, r, _) => {
+        BlockingAssignRange(d) => {
             // §10.3 / §11.5.1: preserving the other destination bits is VM
             // bookkeeping, not a value input of this assignment.
-            push(writes, bits(*s as usize, *l, *r, widths)?)?;
+            push(writes, bits(d.signal_id as usize, d.hi, d.lo, widths)?)?;
         }
         BlockingAssignBitDyn(s, index, _) if known.contains_key(&Key(*index)) => {
             let bit = known[&Key(*index)];
             push(writes, bits(*s as usize, bit, bit, widths)?)?;
         }
-        BlockingAssignBitDyn(s, ..) | BlockingAssignRangeDyn(s, ..) => {
+        BlockingAssignBitDyn(s, ..) => {
             *precision = Precision::Conservative(ConservativeReason::DynamicIndex);
             push(writes, Region::Whole { sid: sid(*s)? })?;
+        }
+        BlockingAssignRangeDyn(d) => {
+            *precision = Precision::Conservative(ConservativeReason::DynamicIndex);
+            push(writes, Region::Whole { sid: sid(d.signal_id)? })?;
         }
         NbaAssign(..)
         | NbaAssignRange(..)
@@ -571,9 +576,11 @@ fn analyze<const COUNT: bool>(
                 input = inner;
             }
             match &input.kind {
-                ExprKind::Number(
-                    NumberLiteral::Integer { .. } | NumberLiteral::UnbasedUnsized(_),
-                ) => {}
+                ExprKind::Number(n)
+                    if matches!(
+                        **n,
+                        NumberLiteral::Integer { .. } | NumberLiteral::UnbasedUnsized(_)
+                    ) => {}
                 _ => {
                     let src = resolve_bit(input, scope).ok_or(Reason::Opaque)?;
                     push(reads, bits(src.sig_id as usize, src.bit, src.bit, widths)?)?;
@@ -588,7 +595,10 @@ fn analyze<const COUNT: bool>(
                 push(reads, bits(src.sig_id as usize, src.bit, src.bit, widths)?)?;
                 push(writes, bits(dst.sig_id as usize, dst.bit, dst.bit, widths)?)?;
             }
-            FusedGate::Bin2 { .. } | FusedGate::Mux2 { .. } | FusedGate::UdpLut3 { .. } => {
+            FusedGate::Bin2 { .. }
+            | FusedGate::Mux2 { .. }
+            | FusedGate::UdpLut3 { .. }
+            | FusedGate::UdpCombLut { .. } => {
                 return Err(Reason::UnsupportedEntry);
             }
         },

@@ -28,3 +28,9 @@ mod retention_write_while_off;
 
 #[path = "upf/retention_hold_while_off.rs"]
 mod retention_hold_while_off;
+
+#[path = "upf/sibling_regressions.rs"]
+mod sibling_regressions;
+
+#[path = "upf/state_and_isolation.rs"]
+mod state_and_isolation;

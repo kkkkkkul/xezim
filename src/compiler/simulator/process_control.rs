@@ -83,21 +83,19 @@ impl Simulator {
             cur = inner;
         }
         let callee = match &cur.kind {
-            ExprKind::Call { func, args } => {
+            ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args);
                 if !args.is_empty() {
                     return None;
                 }
                 func.as_ref()
             }
-            ExprKind::MemberAccess { .. } | ExprKind::Ident(_) => cur,
+            ExprKind::MemberAccess(_bx_member_access) => cur,
+            ExprKind::Ident(_) => cur,
             _ => return None,
         };
         // MemberAccess form: `<recv>.await()`
-        if let ExprKind::MemberAccess {
-            expr: receiver,
-            member,
-        } = &callee.kind
-        {
+        if let ExprKind::MemberAccess(bx_member_access1) = &callee.kind
+        {let (receiver, member) = (&bx_member_access1.expr, &bx_member_access1.member);
             if member.name.as_str() == "await" {
                 let h = self.eval_expr(receiver).to_u64().unwrap_or(0);
                 return Self::proc_handle_to_pid(h);
@@ -112,7 +110,7 @@ impl Simulator {
                     .is_some_and(|seg| seg.name.name == "await" && seg.selects.is_empty())
             {
                 let recv_hier = hier_prefix(hier);
-                let receiver = Expression::new(ExprKind::Ident(recv_hier), callee.span);
+                let receiver = Expression::new(ExprKind::Ident(Box::new(recv_hier)), callee.span);
                 let h = self.eval_expr(&receiver).to_u64().unwrap_or(0);
                 return Self::proc_handle_to_pid(h);
             }
@@ -596,8 +594,8 @@ impl Simulator {
         self.release_fork_collections(pid);
         self.remove_fork_signal_captures(pid);
         self.suspended_loop_frames.remove(&pid);
-        if !self.adopted_pids.is_empty() {
-            self.adopted_pids.remove(&pid);
+        if !self.adopted_fork_origins.is_empty() {
+            self.adopted_fork_origins.remove(&pid);
         }
     }
 
@@ -661,14 +659,14 @@ impl Simulator {
 
     /// §9.6.1: the children `wait fork` in process `pid` waits for: the
     /// processes `pid` forked itself, not those handed up to it from a child
-    /// that has finished (`adopted_pids`).
+    /// that has finished (`adopted_fork_origins`).
     pub(super) fn wait_fork_children(&self, pid: usize) -> HashSet<usize> {
         self.parent_children
             .get(&pid)
             .map_or_else(HashSet::default, |kids| {
                 kids.iter()
                     .copied()
-                    .filter(|c| !self.adopted_pids.contains(c))
+                    .filter(|c| !self.adopted_fork_origins.contains_key(c))
                     .collect()
             })
     }
@@ -677,7 +675,7 @@ impl Simulator {
     pub(super) fn has_wait_fork_children(&self, pid: usize) -> bool {
         self.parent_children
             .get(&pid)
-            .is_some_and(|kids| kids.iter().any(|c| !self.adopted_pids.contains(c)))
+            .is_some_and(|kids| kids.iter().any(|c| !self.adopted_fork_origins.contains_key(c)))
     }
     /// A finished or killed process drops its resume markers (`cont_pids`,
     /// `delay_pids`, `delay_resumed`).
@@ -833,9 +831,7 @@ impl Simulator {
             self.wake_await_waiters(&terminated);
         }
 
-        if !self.adopted_pids.is_empty() {
-            self.adopted_pids.remove(&child_pid);
-        }
+        let fork_origin = self.adopted_fork_origins.remove(&child_pid).unwrap_or(child_pid);
         // Reparent any still-running children of the completing process to its
         // own parent, so the fork descendant tree stays connected: a `disable
         // fork` or `kill()` higher up still reaches grandchildren whose
@@ -852,7 +848,7 @@ impl Simulator {
                 for c in regrandkids {
                     self.process_parents.insert(c, grandparent);
                     self.parent_children.entry(grandparent).or_default().push(c);
-                    self.adopted_pids.insert(c);
+                    self.adopted_fork_origins.insert(c, fork_origin);
                 }
             }
         }

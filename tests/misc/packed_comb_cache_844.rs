@@ -69,6 +69,9 @@ endmodule
         b"XZCMB102",
         b"XZCMB103",
         b"XZCMB104",
+        b"XZCMB105",
+        b"XZCMB106",
+        b"XZCMB107",
     ] {
         let mut bytes = std::fs::read(&prepared).unwrap();
         bytes[..8].copy_from_slice(old_magic);

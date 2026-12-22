@@ -234,7 +234,7 @@ impl Simulator {
     /// A statement-coverage marker inserted by `--code-coverage`.
     fn is_cov_marker(s: &Statement) -> bool {
         matches!(&s.kind, StatementKind::Expr(e)
-            if matches!(&e.kind, ExprKind::SystemCall { name, .. } if name == super::COV_HIT_TASK))
+            if matches!(&e.kind, ExprKind::SystemCall(__z) if matches!(&**__z, SystemCallData { name, .. } if name == super::COV_HIT_TASK)))
     }
 
     pub fn exec_statement(&mut self, stmt: &Statement) {
@@ -1067,7 +1067,7 @@ impl Simulator {
                         // blocks advance while we're sleeping in a task.
                         self.run_events_until(target);
                         if self.time < target {
-                            self.time = target;
+                            self.set_sim_time(target);
                             publish_sim_time(target);
                         }
                         // Full active→inactive→NBA traversal at the new
@@ -1469,7 +1469,7 @@ impl Simulator {
                             .last()
                             .copied()
                             .unwrap_or(false)
-                        && matches!(Self::unparen(e).kind, ExprKind::RangeSelect { .. })
+                        && matches!(Self::unparen(e).kind, ExprKind::RangeSelect(_))
                     {
                         if let Some((src, idx, width)) =
                             self.collection_slice_indices(Self::unparen(e))
@@ -1550,7 +1550,7 @@ impl Simulator {
                         && matches!(
                             e.kind,
                             ExprKind::Ident(_)
-                                | ExprKind::MemberAccess { .. }
+                                | ExprKind::MemberAccess(_)
                                 | ExprKind::Index { .. }
                         )
                         && self.root_may_hold_struct(e)
@@ -1658,30 +1658,39 @@ impl Simulator {
                 // those invocations. (Approximation: the whole executing
                 // process is terminated — exact for the common `fork
                 // task_a; task_b; join` + `disable task_b` shape.)
-                if let Some(pids) = self.active_task_pids.get(name).cloned() {
+                // A hierarchical target (`disable u.t`) names the task by
+                // its instance path, under which its activations register.
+                let task_key = self.disable_task_key(target);
+                let task_name = task_key
+                    .as_deref()
+                    .or_else(|| (target.path.len() == 1).then_some(name));
+                if let Some(name) = task_name
+                    && let Some(pids) = self.active_task_pids.get(name).cloned()
+                {
                     // The disabling process is itself an active activation of
                     // the task (§#19 self-disable): it must unwind its own
                     // call too, not just terminate the other activations.
                     let self_runs_task = pids.contains(&self.current_pid);
-                    // An ANCESTOR executing the task (the disabling process was
-                    // forked inside it) is unwound out of the call instead —
-                    // see `disable_remote_block`.
-                    let mut to_kill: HashSet<usize> = pids
-                        .into_iter()
-                        .filter(|&p| {
-                            p != self.current_pid
-                                && !self.killed_pids.contains(&p)
-                                && !self.is_fork_ancestor(p, self.current_pid)
-                        })
-                        .collect();
+                    // If a child disables its ancestor's task, unwind that
+                    // activation using its resolved name too. The child is
+                    // among the task's descendants and may be killed.
+                    let mut ancestors = Vec::new();
+                    let mut to_kill = HashSet::default();
+                    for pid in pids {
+                        if pid == self.current_pid || self.killed_pids.contains(&pid) {
+                            continue;
+                        }
+                        if self.is_fork_ancestor(pid, self.current_pid) {
+                            ancestors.push(pid);
+                        } else {
+                            to_kill.insert(pid);
+                        }
+                    }
                     // §35.9: an EXPORTED task that is the target returns 0 to
                     // its C caller, and the process carries on in the C code.
                     let handled = !self.dpi_tasks.is_empty()
                         && self.dpi_disable_exported_task(name, &mut to_kill);
-                    if to_kill.is_empty() && handled {
-                        return;
-                    }
-                    if !to_kill.is_empty() || self_runs_task {
+                    if handled || !to_kill.is_empty() || !ancestors.is_empty() || self_runs_task {
                         // §9.6.2: `disable <task>` terminates the task's
                         // activity, but the CALLING process RESUMES at the
                         // statement after the task-enabling statement -- it is
@@ -1690,17 +1699,14 @@ impl Simulator {
                         // (and their descendants), then unpark it and post a
                         // block-disable so its task frame's ScopePop unwinds
                         // and control resumes after the call.
-                        //
-                        // A HIERARCHICALLY-QUALIFIED task name (`disable
-                        // g_a.t`) cannot be matched to one activation when a
-                        // same-named task (g_b.t) is nested inside — the
-                        // frames only carry a dotted name, and the graceful
-                        // unwind can pop the wrong inner frame. For those we
-                        // fall back to terminating the whole executing
-                        // process, which still stops all activity of the call.
-                        let qualified = name.contains('.');
                         for &pid in &to_kill {
-                            self.disable_remote_unpark(pid, name, qualified);
+                            self.disable_remote_unpark(pid, name);
+                        }
+                        ancestors.sort_unstable();
+                        for pid in ancestors {
+                            if !self.killed_pids.contains(&pid) {
+                                self.disable_remote_unpark(pid, name);
+                            }
                         }
                         // Unwind the calling process's OWN activation of the
                         // task so it resumes after the task-enabling statement
@@ -1708,7 +1714,10 @@ impl Simulator {
                         // activation, and the disable originates in its body,
                         // so the top task frame to unwind is its own — even
                         // for a qualified name `disable a.t`.
-                        if self_runs_task {
+                        if self.killed_pids.contains(&self.current_pid) {
+                            self.disable_target = Some(name.to_string());
+                            self.break_flag = true;
+                        } else if self_runs_task {
                             self.disable_target = Some(name.to_string());
                             self.break_flag = true;
                             self.disable_check_pending = true;
@@ -1876,9 +1885,9 @@ impl Simulator {
                 if a.is_property {
                     // §16.15 `default disable iff <guard>;` (a marker item
                     // the parser emits in the declaring scope).
-                    if let ExprKind::SystemCall { name, args } = &a.expr.kind
-                        && name == "$sva_default_disable"
-                    {
+                    if let ExprKind::SystemCall(bx_system_call) = &a.expr.kind
+                        && bx_system_call.name == "$sva_default_disable"
+                    {let (_name, args) = (&bx_system_call.name, &bx_system_call.args);
                         if let Some(g) = args.first() {
                             let mut g = g.clone();
                             self.sva_resolve_signals(&mut g);
@@ -1907,7 +1916,7 @@ impl Simulator {
                     // (common `@(clk) <expr>` shape) and stored in
                     // `module.property_decls`.
                     let resolved_expr: Expression = match &a.expr.kind {
-                        ExprKind::Ident(_) | ExprKind::MemberAccess { .. }
+                        ExprKind::Ident(_) | ExprKind::MemberAccess(_)
                             if let Some(name) = self.sva_named_key(&a.expr) =>
                         {
                             if let Some(body) = self.sva_body_with_defaults(&name) {
@@ -1925,7 +1934,7 @@ impl Simulator {
                         // this shape fell through unresolved and the assert
                         // was silently dropped: it never passed, never
                         // failed, and read as always-true.
-                        ExprKind::Call { func, args } => {
+                        ExprKind::Call(bx_call) => {let (func, args) = (&bx_call.func, &bx_call.args);
                             // §26.3: `pkg::p(...)` names that package's
                             // property; any other dotted name its leaf.
                             let pname: Option<String> =
@@ -1970,12 +1979,12 @@ impl Simulator {
                     // into the unclocked (boolean observed-probe) path, which
                     // silently drops a temporal property.
                     let mut clocked: Option<(Vec<EventExpr>, Expression)> = None;
-                    if !matches!(resolved_expr.kind, ExprKind::SvaClocked { .. }) {
+                    if !matches!(resolved_expr.kind, ExprKind::SvaClocked(_)) {
                         clocked = self.sva_lift_embedded_clock(&resolved_expr);
                     }
                     if clocked.is_none() {
                         clocked = match &resolved_expr.kind {
-                            ExprKind::SvaClocked { events, body } => {
+                            ExprKind::SvaClocked(bx_sva_clocked) => {let (events, body) = (&bx_sva_clocked.events, &bx_sva_clocked.body);
                                 let mut events = events.clone();
                                 self.sva_resolve_inferred_events(
                                     &mut events, a.inferred_clock.as_deref(), a.span,
@@ -2140,8 +2149,8 @@ impl Simulator {
                         && matches!(
                             lvalue.kind,
                             ExprKind::Index { .. }
-                                | ExprKind::RangeSelect { .. }
-                                | ExprKind::MemberAccess { .. }
+                                | ExprKind::RangeSelect(_)
+                                | ExprKind::MemberAccess(_)
                                 | ExprKind::Ident(_)
                         ) {
                         self.force_select_range(lvalue)
@@ -2276,8 +2285,8 @@ impl Simulator {
                         && matches!(
                             lvalue.kind,
                             ExprKind::Index { .. }
-                                | ExprKind::RangeSelect { .. }
-                                | ExprKind::MemberAccess { .. }
+                                | ExprKind::RangeSelect(_)
+                                | ExprKind::MemberAccess(_)
                                 | ExprKind::Ident(_)
                         )
                     {
@@ -2691,7 +2700,7 @@ impl Simulator {
         // (`lhs <= [repeat(n)] @(edge sig) rhs`): capture RHS now into
         // `PendingIntraWrite` and park directly without virtual PIDs or AST
         // synthesis.
-        if matches!(&rvalue.kind, ExprKind::SystemCall { .. })
+        if matches!(&rvalue.kind, ExprKind::SystemCall(_))
             && let Some((n, event, rhs)) = self.intra_event_parts(rvalue, stmt.span)
         {
             let frozen_lvalue = self.freeze_lvalue_indices(lvalue);
@@ -2825,10 +2834,12 @@ impl Simulator {
                 // Fixed arrays and records use stable leaf storage. Runtime-sized
                 // collections retain their own size/default update path.
                 let mut root = lvalue;
-                while let ExprKind::Index { expr, .. }
-                | ExprKind::MemberAccess { expr, .. } = &root.kind
-                {
-                    root = expr;
+                loop {
+                    match &root.kind {
+                        ExprKind::Index { expr, .. } => root = expr,
+                        ExprKind::MemberAccess(__z) => root = &__z.expr,
+                        _ => break,
+                    }
                 }
                 let capture = if let ExprKind::Ident(h) = &root.kind {
                     let name = self.resolve_hier_name(h);
@@ -2959,9 +2970,18 @@ impl Simulator {
         // edge (output skew) instead of driving now.
         let mut cb_sels: Vec<&Expression> = Vec::new();
         let mut cb_base = lvalue;
-        while let ExprKind::Index { expr, .. } | ExprKind::RangeSelect { expr, .. } = &cb_base.kind {
-            cb_sels.push(cb_base);
-            cb_base = expr;
+        loop {
+            match &cb_base.kind {
+                ExprKind::Index { expr, .. } => {
+                    cb_sels.push(cb_base);
+                    cb_base = expr;
+                }
+                ExprKind::RangeSelect(__z) => {
+                    cb_sels.push(cb_base);
+                    cb_base = &__z.expr;
+                }
+                _ => break,
+            }
         }
         let cb_base_flat;
         if let Some(f) = Self::member_chain_as_flat_ident(cb_base) {
@@ -3013,7 +3033,7 @@ impl Simulator {
                         .cloned();
                     let net_ident = |selects| {
                         Expression::new(
-                            ExprKind::Ident(crate::ast::expr::HierarchicalIdentifier {
+                            ExprKind::Ident(Box::new(crate::ast::expr::HierarchicalIdentifier {
                                 root: None,
                                 module_scoped: false,
                                 path: vec![crate::ast::expr::HierPathSegment {
@@ -3027,7 +3047,7 @@ impl Simulator {
                                 cached_signal_id: crate::ast::cache::SignalCache::new(None),
                                 cached_resolved_name: crate::ast::cache::NameCache::new(),
                                 bound: crate::ast::binding::Bound::UNSET,
-                            }),
+                            })),
                             lvalue.span,
                         )
                     };
@@ -3036,10 +3056,10 @@ impl Simulator {
                         for (depth, seg) in hier.path[sig_at..].iter().enumerate() {
                             if depth != 0 {
                                 target = Expression::new(
-                                    ExprKind::MemberAccess {
+                                    ExprKind::MemberAccess(Box::new(MemberAccessData {
                                         expr: Box::new(target),
                                         member: seg.name.clone(),
-                                    },
+                                    })),
                                     lvalue.span,
                                 );
                             }
@@ -3064,10 +3084,10 @@ impl Simulator {
                     let target = base.map(|mut t| {
                         for layer in cb_sels.iter().rev() {
                             let mut l = (*layer).clone();
-                            if let ExprKind::Index { expr, .. }
-                            | ExprKind::RangeSelect { expr, .. } = &mut l.kind
-                            {
-                                *expr = Box::new(t);
+                            match &mut l.kind {
+                                ExprKind::Index { expr, .. } => *expr = Box::new(t),
+                                ExprKind::RangeSelect(__z) => *__z.expr = t,
+                                _ => {}
                             }
                             t = l;
                         }
